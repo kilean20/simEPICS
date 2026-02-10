@@ -1,3 +1,4 @@
+import os
 import asyncio
 import threading
 import zlib
@@ -6,11 +7,14 @@ import numpy as np
 from caproto.server import PVGroup, pvproperty
 from caproto.asyncio.server import start_server
 
+os.environ['EPICS_CA_ADDR_LIST'] = '127.0.0.1'
+os.environ['EPICS_CA_AUTO_ADDR_LIST'] = 'NO'
+
 # -----------------------
 # Random Neural Net f(x)
 # -----------------------
 class RandomNN:
-    def __init__(self, in_dim: int, out_dim: int, hidden: int = 64, depth: int = 2, seed: int = 0):
+    def __init__(self, in_dim: int, out_dim: int, hidden: int = 16, depth: int = 2, seed: int = 0):
         rng = np.random.default_rng(seed)
         dims = [in_dim] + [hidden] * depth + [out_dim]
         self.weights = [(rng.normal(0, 0.5, (d1, d0)), rng.normal(0, 0.5, (d1,))) 
@@ -130,20 +134,61 @@ def create_interactive_ioc(input_pv_info, output_pv_info, seed=0):
 # -----------------------
 # Background Runner
 # -----------------------
+# def run_ioc_background(ioc):
+    # def _run():
+        # loop = asyncio.new_event_loop()
+        # asyncio.set_event_loop(loop)
+        # coro = start_server(ioc.pvdb, interfaces=['0.0.0.0'])
+        # try:
+            # loop.run_until_complete(coro)
+            # loop.run_forever()
+        # except Exception as e:
+            # print(f"Background IOC Server Error: {e}")
+        # finally:
+            # loop.close()
+
+    # thread = threading.Thread(target=_run, daemon=True)
+    # thread.start()
+    # time.sleep(1.0) 
+    # return thread
+    
+    
+# --- Updated Background Runner in sim_ioc_lib.py ---
 def run_ioc_background(ioc):
+    # We create the loop here so we can return it to the user
+    loop = asyncio.new_event_loop()
+
     def _run():
-        loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
+        # start_server returns a 'Server' object or runner
         coro = start_server(ioc.pvdb, interfaces=['0.0.0.0'])
+        
+        # This task runs the actual EPICS server
+        server_task = loop.create_task(coro)
+        
         try:
-            loop.run_until_complete(coro)
             loop.run_forever()
         except Exception as e:
             print(f"Background IOC Server Error: {e}")
         finally:
+            # 1. Capture and cancel all tasks
+            pending = asyncio.all_tasks(loop)
+            for task in pending:
+                task.cancel()
+            
+            # 2. Allow a small window for tasks to handle CancelledError
+            # and for the network selector to release sockets
+            if pending:
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            
+            # 3. Windows-specific: let the loop breathe before closing
+            loop.run_until_complete(asyncio.sleep(0.1))
+            
+            # 4. Final teardown
+            loop.run_until_complete(loop.shutdown_asyncgens())
             loop.close()
-
+            print("IOC Loop Closed.")
     thread = threading.Thread(target=_run, daemon=True)
     thread.start()
     time.sleep(1.0) 
-    return thread
+    return loop, thread # Return the loop so you can stop it later
