@@ -29,16 +29,59 @@ class RandomNN:
 # -----------------------
 # Dynamic IOC Factory
 # -----------------------
-def create_interactive_ioc(input_pv_info, output_pv_info, seed=0):
+def _as_config(config):
+    if config is None:
+        return {}
+    if isinstance(config, dict):
+        return dict(config)
+    return {"value": config}
+
+
+def _record_for(value, read_only):
+    if isinstance(value, str):
+        return "stringin" if read_only else "stringout"
+    return "ai" if read_only else "ao"
+
+
+def create_interactive_ioc(input_pv_info, output_pv_info, seed=0, static_pv_info=None):
+    """
+    Create a dynamic IOC.
+
+    input_pv_info:
+        CSET PVs. Each entry may include rd, initial, and ramping_rate.
+    output_pv_info:
+        Dynamic monitor PVs driven by the random neural network. Each entry may
+        include min, max, and value.
+    static_pv_info:
+        Status/config PVs that should exist but should not be driven by the NN.
+        Each entry may be a literal value or a dict with value/read_only/record.
+    """
     attrs = {}
+    static_pv_info = static_pv_info or {}
+
+    defined_pvs = set()
+    duplicate_pvs = (
+        set(input_pv_info)
+        & set(output_pv_info)
+        | set(input_pv_info)
+        & set(static_pv_info)
+        | set(output_pv_info)
+        & set(static_pv_info)
+    )
+    if duplicate_pvs:
+        raise ValueError(f"Duplicate PV definitions: {sorted(duplicate_pvs)}")
     
     # Simple shared dictionary for targets within this closure
-    targets = {cset: 0.0 for cset in input_pv_info.keys()}
+    targets = {
+        cset: float(_as_config(config).get('initial', _as_config(config).get('value', 0.0)))
+        for cset, config in input_pv_info.items()
+    }
     
     # Helper to build the CSET and RD pairs
     for cset_name, config in input_pv_info.items():
-        config = config or {}
+        config = _as_config(config)
         ramp_rate = config.get('ramping_rate', 10.0)
+        initial = float(config.get('initial', config.get('value', 0.0)))
         
         # Determine Readback Name
         if 'rd' in config:
@@ -47,9 +90,12 @@ def create_interactive_ioc(input_pv_info, output_pv_info, seed=0):
             rd_name = cset_name.replace(":I_CSET", ":I_RD")
         else:
             rd_name = f"{cset_name}:I_RD"
+        if rd_name in defined_pvs or cset_name in defined_pvs:
+            raise ValueError(f"Duplicate PV definition for {cset_name} or {rd_name}")
+        defined_pvs.update([cset_name, rd_name])
 
         # 1. Setup CSET property
-        cset_prop = pvproperty(value=0.0, record="ao", name=cset_name)
+        cset_prop = pvproperty(value=initial, record=config.get("record", "ao"), name=cset_name)
         
         # Define and attach the putter
         def make_putter(name):
@@ -61,7 +107,7 @@ def create_interactive_ioc(input_pv_info, output_pv_info, seed=0):
         attrs[cset_name] = cset_prop.putter(make_putter(cset_name))
 
         # 2. Setup RD property
-        rd_prop = pvproperty(value=0.0, read_only=True, record="ai", name=rd_name)
+        rd_prop = pvproperty(value=initial, read_only=True, record=config.get("rd_record", "ai"), name=rd_name)
 
         # Define and attach the ramping startup
         def make_rd_startup(c_name, r_rate, s_val):
@@ -81,8 +127,33 @@ def create_interactive_ioc(input_pv_info, output_pv_info, seed=0):
         attrs[rd_name] = rd_prop.startup(make_rd_startup(cset_name, ramp_rate, seed))
 
     # 3. Setup Monitor Outputs
-    for name in output_pv_info.keys():
-        attrs[name] = pvproperty(value=0.0, read_only=True, record="ai", name=name)
+    for name, config in output_pv_info.items():
+        if name in defined_pvs:
+            raise ValueError(f"Duplicate PV definition for {name}")
+        defined_pvs.add(name)
+        config = _as_config(config)
+        value = config.get("value", 0.0)
+        attrs[name] = pvproperty(
+            value=value,
+            read_only=True,
+            record=config.get("record", _record_for(value, read_only=True)),
+            name=name,
+        )
+
+    # 3b. Setup static status/config PVs
+    for name, config in static_pv_info.items():
+        if name in defined_pvs:
+            raise ValueError(f"Duplicate PV definition for {name}")
+        defined_pvs.add(name)
+        config = _as_config(config)
+        value = config.get("value", 0.0)
+        read_only = bool(config.get("read_only", False))
+        attrs[name] = pvproperty(
+            value=value,
+            read_only=read_only,
+            record=config.get("record", _record_for(value, read_only=read_only)),
+            name=name,
+        )
 
     # 4. Main Simulation Loop (Neural Net)
     async def main_loop(self, instance, async_lib):
@@ -105,7 +176,7 @@ def create_interactive_ioc(input_pv_info, output_pv_info, seed=0):
                 
                 for i, name in enumerate(output_names):
                     val = float(y_raw[i])
-                    config = output_pv_info[name]
+                    config = _as_config(output_pv_info[name])
                     if config and 'min' in config and 'max' in config:
                         y_scaled = config['min'] + (val + 1) * 0.5 * (config['max'] - config['min'])
                     else:
