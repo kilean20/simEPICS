@@ -14,7 +14,7 @@ os.environ['EPICS_CA_AUTO_ADDR_LIST'] = 'NO'
 # Random Neural Net f(x)
 # -----------------------
 class RandomNN:
-    def __init__(self, in_dim: int, out_dim: int, hidden: int = 16, depth: int = 2, seed: int = 0):
+    def __init__(self, in_dim: int, out_dim: int, hidden: int = 16, depth: int = 3, seed: int = 0):
         rng = np.random.default_rng(seed)
         dims = [in_dim] + [hidden] * depth + [out_dim]
         self.weights = [(rng.normal(0, 0.5, (d1, d0)), rng.normal(0, 0.5, (d1,))) 
